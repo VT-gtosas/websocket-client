@@ -1,0 +1,450 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <title>Market Data & Order Routing WS Test</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+  <style>
+    body    { background:#f8f9fa; }
+    #log    { height:260px; overflow:auto; font-family:monospace; white-space:pre-wrap; }
+    .log-line  { margin:0; }
+    .log-info  { color:#212529; }
+    .log-debug { color:#0d6efd; }
+    .log-error { color:#dc3545; }
+    .log-json  { color:#198754; }
+    .log-success { color:#198754; font-weight:bold; }
+    .timestamp { color:#6c757d; }
+    .order-form { background:#fff; border-radius:8px; padding:20px; margin-bottom:20px; }
+    .form-section { margin-bottom:15px; }
+  </style>
+</head>
+<body>
+  <div class="container my-4">
+    <h3 class="mb-3">Market Data & Order Routing – WebSocket STOMP</h3>
+
+    <!-- Formulario de conexión -->
+    <form id="form" class="row g-3" novalidate>
+      <div class="col-md-3">
+        <label class="form-label">Host (wss)</label>
+        <input id="host" class="form-control" value="localhost:8443" required>
+      </div>
+      <div class="col-md-3">
+        <label class="form-label">Token</label>
+        <input id="token" class="form-control" required>
+      </div>
+      <div class="col-md-2">
+        <label class="form-label">Market ID</label>
+        <input id="marketId" class="form-control" value="bvl" required>
+      </div>
+      <div class="col-md-2 d-flex align-items-end">
+        <button id="btnConnect" class="btn btn-success w-100">Conectar</button>
+      </div>
+      <div class="col-md-2 d-flex align-items-end">
+        <button id="btnDisconnect" class="btn btn-secondary w-100" disabled>Salir</button>
+      </div>
+    </form>
+
+    <!-- Formulario de órdenes -->
+    <div class="order-form">
+      <h5>Nueva Orden</h5>
+      <form id="orderForm" class="row g-3">
+        <div class="col-md-3">
+          <label class="form-label">Símbolo</label>
+          <input id="symbol" class="form-control" placeholder="ej: GGAL" required>
+        </div>
+        <div class="col-md-2">
+          <label class="form-label">Lado</label>
+          <select id="side" class="form-control" required>
+            <option value="">Seleccionar</option>
+            <option value="Buy">Compra</option>
+            <option value="Sell">Venta</option>
+          </select>
+        </div>
+        <div class="col-md-2">
+          <label class="form-label">Cantidad</label>
+          <input id="quantity" class="form-control" type="number" placeholder="100" required>
+        </div>
+        <div class="col-md-2">
+          <label class="form-label">Precio</label>
+          <input id="price" class="form-control" type="number" step="0.01" placeholder="100.50">
+        </div>
+        <div class="col-md-2">
+          <label class="form-label">Tipo</label>
+          <select id="ordType" class="form-control" required>
+            <option value="Limit">Limit</option>
+            <option value="Market">Market</option>
+            <option value="Stop">Stop</option>
+          </select>
+        </div>
+        <div class="col-md-1 d-flex align-items-end">
+          <button id="btnSendOrder" class="btn btn-primary w-100" disabled>Enviar</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Formulario de cancelación -->
+    <div class="order-form">
+      <h5>Cancelar Orden</h5>
+      <form id="cancelForm" class="row g-3">
+        <div class="col-md-4">
+          <label class="form-label">Client Order ID</label>
+          <input id="cancelClOrdId" class="form-control" placeholder="ID de la orden a cancelar" required>
+        </div>
+        <div class="col-md-2">
+          <label class="form-label">Tipo</label>
+          <select id="cancelType" class="form-control" required>
+            <option value="CANCEL">Cancelar</option>
+            <option value="REPLACE">Reemplazar</option>
+          </select>
+        </div>
+        <div class="col-md-2">
+          <label class="form-label">Proprietary</label>
+          <input id="cancelProprietary" class="form-control" placeholder="prop">
+        </div>
+        <div class="col-md-2 d-flex align-items-end">
+          <button id="btnCancelOrder" class="btn btn-warning w-100" disabled>Cancelar</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Órdenes Activas -->
+    <div class="order-form">
+      <div class="d-flex justify-content-between align-items-center mb-2">
+        <h5 class="mb-0">Órdenes Activas</h5>
+        <button id="btnClearCompleted" class="btn btn-sm btn-outline-secondary" onclick="clearCompletedOrders()">
+          Limpiar Completadas
+        </button>
+      </div>
+      <div id="activeOrders" class="border rounded bg-white p-2" style="max-height: 200px; overflow-y: auto;">
+        <div class="text-muted">No hay órdenes activas</div>
+      </div>
+    </div>
+
+    <div class="mt-4">
+      <h6>Log</h6>
+      <div id="log" class="border rounded bg-white p-2"></div>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@stomp/stompjs@7.0.0/bundles/stomp.umd.js"></script>
+  <script>
+    const qs  = id => document.getElementById(id);
+    const logEl = qs('log');
+
+    let autoScroll = true;
+    let client = null;
+    let orderCounter = 1;
+    let activeOrders = new Map(); // Para almacenar órdenes activas
+
+    logEl.addEventListener('scroll', () => {
+      const atBottom = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 5;
+      autoScroll = atBottom;
+    });
+
+    /* ────── log ────────────────────────────────────── */
+    function now() { return new Date().toLocaleTimeString('es-AR', {hour12:false}); }
+
+    function append(text, cls='log-info') {
+      const div = document.createElement('div');
+      div.className = `log-line ${cls}`;
+      div.innerHTML = `<span class="timestamp">[${now()}]</span> ${text}`;
+      logEl.appendChild(div);
+
+      if (autoScroll) {
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+    }
+
+    function pretty(msg) {
+      try { append(JSON.stringify(JSON.parse(msg), null, 2), 'log-json'); }
+      catch { append(msg); }
+    }
+
+    function wsUrl(host, token) {
+      return `wss://${host}/vanoms-be-core/rest/api/intercon/stomp/websocket?access_token=${encodeURIComponent(token)}`;
+    }
+
+    function setButtons(connected) {
+      qs('btnConnect').disabled    = connected;
+      qs('btnDisconnect').disabled = !connected;
+      qs('btnSendOrder').disabled  = !connected;
+      qs('btnCancelOrder').disabled = !connected;
+    }
+
+    function connectWS(e) {
+      e.preventDefault();
+      const host     = qs('host').value.trim();
+      const token    = qs('token').value.trim();
+      const marketId = qs('marketId').value.trim().toLowerCase();
+      if (!host || !token || !marketId) return;
+
+      const mdTopic = `/intercon/stomp/bc/md/${marketId}`;
+      const orTopic = `/user/intercon/stomp/bc/or`;
+
+      if (client) try { client.deactivate(); } catch {}
+
+      client = new StompJs.Client({
+        brokerURL        : wsUrl(host, token),
+        reconnectDelay   : 3000,
+        heartbeatIncoming: 10000,
+        heartbeatOutgoing: 20000,
+        debug            : m => append(m, 'log-debug')
+      });
+
+      client.onConnect = () => {
+        append(`Conectado. Topics: ${mdTopic}, ${orTopic}`, 'log-success');
+        
+        // Suscribirse a Market Data
+        const mdSubscription = client.subscribe(mdTopic, msg => {
+          append(`Market Data:`, 'log-info');
+          pretty(msg.body);
+        });
+        append(`Suscrito a Market Data: ${mdTopic}`, 'log-success');
+        
+        // Suscribirse a Order Routing responses
+        const orSubscription = client.subscribe(orTopic, msg => {
+          append(`Order Response:`, 'log-success');
+          pretty(msg.body);
+          
+          // Procesar respuesta de orden
+          try {
+            const response = JSON.parse(msg.body);
+            append(`Debug - Tipo: ${response.type}, Status: ${response.status}`, 'log-debug');
+            
+            if (response.order) {
+              const orderId = response.order.clientId || response.order.orderId || response.order.id || `UNKNOWN_${Date.now()}`;
+              const status = response.order.status || response.status || 'UNKNOWN';
+              const marketId = response.order.marketId || 'N/A';
+              const quantity = response.order.quantity || 'N/A';
+              const price = response.order.price || 'N/A';
+              const proprietary = response.order.proprietary || 'N/A';
+              
+              append(`Orden procesada exitosamente`, 'log-success');
+              append(`Order ID: ${orderId}`, 'log-success');
+              append(`Estado: ${status}`, 'log-success');
+              append(`Mercado: ${marketId}`, 'log-success');
+              append(`Cantidad: ${quantity}`, 'log-success');
+              append(`Precio: ${price}`, 'log-success');
+              
+              if (activeOrders.has(orderId)) {
+                const existingOrder = activeOrders.get(orderId);
+                existingOrder.status = status;
+                existingOrder.timestamp = new Date();
+                activeOrders.set(orderId, existingOrder);
+              } else {
+                // Nueva orden
+                activeOrders.set(orderId, {
+                  id: orderId,
+                  status: status,
+                  symbol: `${marketId}`,
+                  quantity: quantity,
+                  price: price,
+                  proprietary: proprietary,
+                  timestamp: new Date()
+                });
+              }
+              
+              updateActiveOrdersDisplay();
+              append(`Debug - Órdenes activas: ${activeOrders.size}`, 'log-debug');
+              
+              // Actualizar el campo de cancelación con el nuevo Order ID
+              qs('cancelClOrdId').value = orderId;
+            } else if (response.status === 'ERROR') {
+              append(`Error en la orden: ${response.description || 'Error desconocido'}`, 'log-error');
+            }
+          } catch (e) {
+          }
+        });
+        append(`Suscrito a Order Routing: ${orTopic}`, 'log-success');
+        
+        setButtons(true);
+      };
+
+      client.onStompError     = f => append(`Broker error: ${f.headers?.message} ${f.body}`, 'log-error');
+      client.onWebSocketClose = e => {
+        append(`WebSocket cerrado: ${e.code} ${e.reason}`, 'log-error');
+        setButtons(false);
+      };
+
+      append('Conectando…');
+      client.activate();
+    }
+
+    function disconnectWS() {
+      if (client) {
+        client.deactivate();
+        append('Desconectado por el usuario');
+        setButtons(false);
+      }
+    }
+
+    function sendNewOrder(e) {
+      e.preventDefault();
+      if (!client || !client.connected) return;
+
+      const symbol = qs('symbol').value.trim();
+      const side = qs('side').value;
+      const quantity = qs('quantity').value;
+      const price = qs('price').value;
+      const ordType = qs('ordType').value;
+      const marketId = qs('marketId').value.trim().toLowerCase();
+
+      if (!symbol || !side || !quantity) {
+        append('Faltan campos requeridos', 'log-error');
+        return;
+      }
+
+      const clOrdId = `ORD_${Date.now()}_${orderCounter++}`;
+      
+	const order = {
+        type: "no", // Requerido por @JsonTypeInfo para NewOrderSingle
+        msgType: "NOS", // NEW_ORDER_SINGLE
+        product: {
+          marketId: marketId,
+          symbol: symbol
+        },
+        side: side,
+        quantity: quantity,
+        price: price || null,
+        ordType: ordType,
+        timeInForce: "Day",
+        account: "1551",
+        settlementType: "3",
+        isByAmount: false,
+        createAccount: false,
+        proprietary: "10086"
+      };
+
+      Object.keys(order).forEach(key => {
+        if (order[key] === null || order[key] === undefined || order[key] === '') {
+          delete order[key];
+        }
+      });
+
+      const orderJson = JSON.stringify(order);
+      append(`Enviando orden: ${clOrdId}`, 'log-info');
+      append(orderJson, 'log-json');
+
+      client.publish({
+        destination: '/intercon/stomp/app/or',
+        body: orderJson
+      });
+      append(`Orden enviada a: /intercon/stomp/app/or`, 'log-success');
+
+      // Limpiar formulario
+      qs('symbol').value = '';
+      qs('quantity').value = '';
+      qs('price').value = '';
+    }
+
+    function sendCancelOrder(e) {
+      e.preventDefault();
+      if (!client || !client.connected) return;
+
+      const clOrdId = qs('cancelClOrdId').value.trim();
+      const type = qs('cancelType').value;
+      const proprietary = qs('cancelProprietary').value.trim();
+
+      if (!clOrdId) {
+        append('Falta el Client Order ID', 'log-error');
+        return;
+      }
+
+      const cancelOrder = {
+        type: "co", // Requerido por @JsonTypeInfo para CancelOrder
+        msgType: "CO", // CANCEL_ORDER
+        cancelType: type,
+        clientId: clOrdId,
+        proprietary: proprietary || null
+      };
+
+      Object.keys(cancelOrder).forEach(key => {
+        if (cancelOrder[key] === null || cancelOrder[key] === undefined || cancelOrder[key] === '') {
+          delete cancelOrder[key];
+        }
+      });
+
+      const cancelJson = JSON.stringify(cancelOrder);
+      append(`Enviando cancelación: ${clOrdId}`, 'log-info');
+      append(cancelJson, 'log-json');
+
+      client.publish({
+        destination: '/intercon/stomp/app/or',
+        body: cancelJson
+      });
+
+      qs('cancelClOrdId').value = '';
+    }
+
+    function updateActiveOrdersDisplay() {
+      const container = qs('activeOrders');
+      append(`Debug - Actualizando display, órdenes: ${activeOrders.size}`, 'log-debug');
+      
+      if (activeOrders.size === 0) {
+        container.innerHTML = '<div class="text-muted">No hay órdenes activas</div>';
+        return;
+      }
+      
+      let html = '';
+      activeOrders.forEach((order, orderId) => {
+        const timeStr = order.timestamp.toLocaleTimeString('es-AR', {hour12:false});
+        html += `
+          <div class="d-flex justify-content-between align-items-center border-bottom py-2">
+            <div>
+              <strong>${orderId}</strong><br>
+              <small class="text-muted">${order.symbol} | ${order.quantity} @ ${order.price}</small>
+            </div>
+            <div class="text-end">
+              <span class="badge bg-${getStatusColor(order.status)}">${order.status}</span><br>
+              <small class="text-muted">${timeStr}</small>
+            </div>
+          </div>
+        `;
+      });
+      
+      append(`Debug - HTML generado: ${html.substring(0, 100)}...`, 'log-debug');
+      container.innerHTML = html;
+    }
+
+function getStatusColor(status) {
+      switch(status?.toUpperCase()) {
+        case 'NEW': return 'success';
+        case 'PENDING_NEW': return 'warning';
+        case 'FILLED': return 'primary';
+        case 'PARTIALLY_FILLED': return 'info';
+        case 'CANCELLED': return 'secondary';
+        case 'REJECTED': return 'danger';
+        case 'CANCEL_PENDING': return 'warning';
+        case 'SUSPENDED': return 'secondary';
+        default: return 'light';
+      }
+    }
+
+    function selectOrderForCancel(orderId) {
+      qs('cancelClOrdId').value = orderId;
+    }
+
+    function clearCompletedOrders() {
+      const completedStatuses = ['FILLED', 'CANCELLED', 'REJECTED', 'SUSPENDED'];
+      let removed = 0;
+      
+      activeOrders.forEach((order, orderId) => {
+        if (completedStatuses.includes(order.status?.toUpperCase())) {
+          activeOrders.delete(orderId);
+          removed++;
+        }
+      });
+      
+      if (removed > 0) {
+        append(`Se limpiaron ${removed} órdenes completadas`, 'log-info');
+        updateActiveOrdersDisplay();
+      }
+    }
+
+    document.getElementById('form').addEventListener('submit', connectWS);
+    qs('btnDisconnect').addEventListener('click', disconnectWS);
+    document.getElementById('orderForm').addEventListener('submit', sendNewOrder);
+    document.getElementById('cancelForm').addEventListener('submit', sendCancelOrder);
+  </script>
+</body>
+</html>
